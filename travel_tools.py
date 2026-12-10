@@ -1,9 +1,12 @@
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 import os
+import re
 import json
 
 
-DATA_DIR = "data"
+# Resolved from this file, not from the current directory, so the app finds
+# its data no matter where it is started from.
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 
 
 # --------------------------------------------------
@@ -45,6 +48,90 @@ def place_to_search_text(place: Dict[str, Any]) -> str:
         parts.append(f"{key}: {value}")
 
     return " ".join(parts).lower()
+
+
+# Alternative spellings people type for cities that are stored under another
+# name in the data files. Keys and values are lower case.
+DESTINATION_ALIASES = {
+    "banaras": "varanasi",
+    "benares": "varanasi",
+    "bangalore": "bengaluru",
+    "bombay": "mumbai",
+    "puducherry": "pondicherry",
+    "nyc": "new york city",
+}
+
+
+def destination_matches(wanted: str, place_destination: str) -> bool:
+    """
+    True when the requested destination is the place's own destination field.
+
+    Only the destination field is compared. Searching the whole description
+    text made a Paris trip return London and New York places whenever their
+    descriptions mentioned Paris.
+    """
+    wanted = DESTINATION_ALIASES.get(wanted, wanted)
+
+    if not wanted or not place_destination:
+        return False
+
+    if wanted == place_destination:
+        return True
+
+    # Whole-word containment in either direction, so "new york" matches
+    # "new york city" and "paris, france" matches "paris", but "delhi" does
+    # not match a destination such as "delhivery".
+    return bool(
+        re.search(r"\b" + re.escape(wanted) + r"\b", place_destination)
+        or re.search(r"\b" + re.escape(place_destination) + r"\b", wanted)
+    )
+
+
+# Currency of a price column is read from its name, for example
+# entry_fee_eur_estimate. Files without a currency in the column name are the
+# Indian city files, whose prices are rupees.
+CURRENCY_SYMBOLS = {
+    "INR": "₹",
+    "EUR": "€",
+    "USD": "$",
+    "GBP": "£",
+}
+
+
+def currency_symbol(currency: str) -> str:
+    return CURRENCY_SYMBOLS.get(currency, f"{currency} ")
+
+
+def parse_number(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+
+    if isinstance(value, (int, float)):
+        return float(value)
+
+    try:
+        return float(str(value).replace(",", "").strip())
+    except ValueError:
+        return None
+
+
+def find_price_and_currency(place: Dict[str, Any]) -> tuple:
+    """
+    Returns (cost, currency). Only numeric values count as a cost, so the
+    text column cost_category ("Premium", "Free") is never used as a price.
+    """
+    for key, value in place.items():
+        match = re.fullmatch(
+            r"(?:entry_fee|ticket_price|price|cost)_([a-z]{3})(?:_estimate)?",
+            key.lower()
+        )
+
+        number = parse_number(value)
+
+        if match and number is not None:
+            return number, match.group(1).upper()
+
+    return None, "INR"
 
 
 # --------------------------------------------------
@@ -219,18 +306,32 @@ def normalize_place(place: Dict[str, Any]) -> Dict[str, Any]:
         ""
     )
 
+    # normalize_place runs more than once on the same record, so keep a
+    # currency that was already worked out.
+    currency = place.get("currency", "INR")
+
     if cost == "":
-        cost = find_key_by_keywords(
-            place,
-            [
-                "cost",
-                "price",
-                "fee",
-                "ticket",
-                "budget"
-            ],
-            500
-        )
+        # Price columns that name their currency, e.g. entry_fee_eur_estimate.
+        price, currency = find_price_and_currency(place)
+
+        if price is not None:
+            cost = price
+
+    if cost == "":
+        # Any other column that looks like a price. Only numbers count, so a
+        # text column such as cost_category ("Premium") is never used.
+        for key, value in place.items():
+            key_lower = key.lower()
+
+            if (
+                any(word in key_lower for word in ["cost", "price", "fee", "ticket", "budget"])
+                and parse_number(value) is not None
+            ):
+                cost = parse_number(value)
+                break
+
+    if cost == "":
+        cost = 500
 
     time_required = get_first_value(
         place,
@@ -264,7 +365,8 @@ def normalize_place(place: Dict[str, Any]) -> Dict[str, Any]:
     normalized["name"] = name if name else "Recommended Place"
     normalized["category"] = category if category else "general"
     normalized["description"] = description if description else "Explore this attraction."
-    normalized["cost"] = cost if cost != "" else 500
+    normalized["cost"] = cost
+    normalized["currency"] = currency
     normalized["time_required"] = time_required if time_required else "Not available"
 
     return normalized
@@ -280,7 +382,9 @@ def load_jsonl_data() -> List[Dict[str, Any]]:
     if not os.path.exists(DATA_DIR):
         raise ValueError("data folder not found. Please create a data folder.")
 
-    for file_name in os.listdir(DATA_DIR):
+    seen = set()
+
+    for file_name in sorted(os.listdir(DATA_DIR)):
         if not file_name.endswith(".jsonl"):
             continue
 
@@ -296,6 +400,18 @@ def load_jsonl_data() -> List[Dict[str, Any]]:
                 try:
                     raw_record = json.loads(line)
                     normalized_record = normalize_place(raw_record)
+
+                    # The Banaras and Varanasi files list many of the same
+                    # places. Keep the first copy of each (destination, name).
+                    key = (
+                        clean_text(normalized_record["destination"]),
+                        clean_text(normalized_record["name"])
+                    )
+
+                    if key in seen:
+                        continue
+
+                    seen.add(key)
                     records.append(normalized_record)
 
                 except json.JSONDecodeError as e:
@@ -305,6 +421,11 @@ def load_jsonl_data() -> List[Dict[str, Any]]:
         raise ValueError("No records found in .jsonl files inside data folder.")
 
     return records
+
+
+def supported_destinations() -> List[str]:
+    """Destination names that exist in the data files, sorted."""
+    return sorted({record["destination"] for record in load_jsonl_data()})
 
 
 # --------------------------------------------------
@@ -387,13 +508,8 @@ def rag_search(state: Dict[str, Any]) -> Dict[str, Any]:
         place = normalize_place(place)
 
         place_destination = clean_text(place.get("destination", ""))
-        search_text = place_to_search_text(place)
 
-        if destination and (
-            destination == place_destination
-            or destination in place_destination
-            or destination in search_text
-        ):
+        if destination_matches(destination, place_destination):
             matched_places.append(place)
 
     retrieved_context = []
@@ -443,11 +559,7 @@ def recommend_places(state: Dict[str, Any]) -> Dict[str, Any]:
         category = clean_text(place_data.get("category", ""))
         description = clean_text(place_data.get("description", ""))
 
-        if destination and (
-            destination == place_destination
-            or destination in place_destination
-            or destination in search_text
-        ):
+        if destination_matches(destination, place_destination):
             score += 20
 
         if interests:
@@ -488,14 +600,19 @@ def partial_response_node(state: Dict[str, Any]) -> Dict[str, Any]:
     recommended_places = state.get("recommended_places", [])
 
     if not recommended_places:
+        destinations = supported_destinations()
+
         return {
             "final_response": {
                 "status": "partial_response",
-                "message": "I could not find matching places for this destination in your JSONL data.",
+                "message": (
+                    f"I have no places for '{state.get('destination')}' in my data. "
+                    "I only know these destinations: " + ", ".join(destinations) + "."
+                ),
                 "destination": state.get("destination"),
                 "recommended_places": [],
                 "missing_fields": state.get("missing_fields", []),
-                "suggestion": "Open /debug-data and check whether your JSONL has a destination/city/location/state field."
+                "supported_destinations": destinations
             }
         }
 
@@ -541,17 +658,45 @@ def estimate_budget(state: Dict[str, Any]) -> Dict[str, Any]:
         food_per_day = 400
         transport_per_day = 300
 
+    # Entry prices come from the data files, in the currency of each file.
+    # Hotel, food and transport are fixed per-day rates written in rupees
+    # above. They are rough defaults, not live prices.
+    currency = "INR"
+
+    if recommended_places:
+        currency = recommended_places[0].get("currency", "INR")
+
     activity_total = 0
 
     for index in range(days):
         if recommended_places:
             place = recommended_places[index % len(recommended_places)]
-            cost = place.get("cost", 500)
+            cost = parse_number(place.get("cost", 500))
 
-            try:
-                activity_total += int(float(cost)) * travelers
-            except Exception:
-                activity_total += 500 * travelers
+            if cost is None:
+                cost = 500
+
+            activity_total += int(cost) * travelers
+
+    if currency != "INR":
+        # The rupee defaults cannot be applied to a trip priced in another
+        # currency, and no exchange rate is available here. Report only the
+        # entry prices, which are in the data's own currency.
+        return {
+            "budget_breakdown": {
+                "currency": currency,
+                "hotel": None,
+                "food": None,
+                "transport": None,
+                "activities": activity_total,
+                "total": None,
+                "per_person": None,
+                "note": (
+                    f"Only entry prices ({currency}) are available for this destination. "
+                    "No hotel, food or transport estimate."
+                )
+            }
+        }
 
     hotel_total = hotel_per_day * days
     food_total = food_per_day * days * travelers
@@ -561,12 +706,17 @@ def estimate_budget(state: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         "budget_breakdown": {
+            "currency": "INR",
             "hotel": hotel_total,
             "food": food_total,
             "transport": transport_total,
             "activities": activity_total,
             "total": total,
-            "per_person": round(total / travelers, 2)
+            "per_person": round(total / travelers, 2),
+            "note": (
+                "Hotel, food and transport use fixed default rates per day. "
+                "Entry prices come from the data files."
+            )
         }
     }
 
@@ -587,9 +737,9 @@ def generate_itinerary(state: Dict[str, Any]) -> Dict[str, Any]:
     if not recommended_places:
         for day in range(1, days + 1):
             itinerary[f"day_{day}"] = {
-                "morning": "No matching place found in your JSONL data.",
-                "afternoon": "Please check destination/city/location/state field in your data.",
-                "evening": "Try another destination or update the dataset."
+                "morning": "No place found for this destination in the data.",
+                "afternoon": "Try one of the destinations the data covers.",
+                "evening": "Add a data file for this destination to extend the app."
             }
 
         return {
@@ -610,6 +760,7 @@ def generate_itinerary(state: Dict[str, Any]) -> Dict[str, Any]:
                 "category": place.get("category", "general"),
                 "description": place.get("description", "Explore this attraction."),
                 "cost": place.get("cost", "Not available"),
+                "currency": place.get("currency", "INR"),
                 "time_required": place.get("time_required", "Not available")
             }
         }

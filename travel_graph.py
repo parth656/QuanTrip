@@ -42,6 +42,11 @@ def route_from_orchestrator(state: TripState) -> str:
 
 
 def route_after_recommendation(state: TripState) -> str:
+    # No places for this destination: say so instead of building a budget
+    # and itinerary out of nothing.
+    if not state.get("recommended_places"):
+        return "partial_response"
+
     missing_fields = state.get("missing_fields", [])
 
     required_for_full_plan = [

@@ -1,3 +1,5 @@
+import os
+import re
 from typing import List, Dict, Any
 from uuid import uuid4
 
@@ -6,18 +8,30 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from travel_graph import run_trip_workflow
+from travel_tools import currency_symbol
 
 
 app = FastAPI(title="QuanTrip AI LangGraph Backend")
 
 
+# The API has no login or cookies, so credentials stay off. Set
+# QUANTRIP_CORS_ORIGINS to a comma-separated list to restrict the origins.
+allowed_origins = [
+    origin.strip()
+    for origin in os.getenv("QUANTRIP_CORS_ORIGINS", "*").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=allowed_origins,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Debug routes list raw data records. They are off unless QUANTRIP_DEBUG=1.
+DEBUG_ROUTES = os.getenv("QUANTRIP_DEBUG") == "1"
 
 
 class TripRequest(BaseModel):
@@ -43,6 +57,17 @@ class ChatResponse(BaseModel):
 
 chat_sessions: Dict[str, Dict[str, Any]] = {}
 
+# Sessions live in memory. Drop the oldest ones so a stream of new session ids
+# cannot grow the dict without limit.
+MAX_SESSIONS = 1000
+
+
+def remember_session(session_id: str, state: Dict[str, Any]) -> None:
+    chat_sessions[session_id] = state
+
+    while len(chat_sessions) > MAX_SESSIONS:
+        chat_sessions.pop(next(iter(chat_sessions)))
+
 
 def to_dict(model: BaseModel) -> Dict[str, Any]:
     if hasattr(model, "model_dump"):
@@ -53,19 +78,25 @@ def to_dict(model: BaseModel) -> Dict[str, Any]:
 
 @app.get("/")
 def home():
+    routes = ["/plan-trip", "/chatbot", "/destinations"]
+
+    if DEBUG_ROUTES:
+        routes += ["/debug-data", "/debug-destinations"]
+
     return {
         "message": "QuanTrip AI backend is running",
         "architecture": "LangGraph + JSONL Data",
-        "routes": [
-            "/plan-trip",
-            "/chatbot",
-            "/debug-data",
-            "/debug-destinations"
-        ]
+        "routes": routes
     }
 
 
-@app.get("/debug-data")
+@app.get("/destinations")
+def destinations():
+    from travel_tools import supported_destinations
+
+    return {"destinations": supported_destinations()}
+
+
 def debug_data():
     from travel_tools import load_jsonl_data
 
@@ -85,7 +116,6 @@ def debug_data():
     }
 
 
-@app.get("/debug-destinations")
 def debug_destinations():
     from travel_tools import load_jsonl_data
 
@@ -105,6 +135,11 @@ def debug_destinations():
         "total_records": len(data),
         "destinations_sample": destinations[:100]
     }
+
+
+if DEBUG_ROUTES:
+    app.get("/debug-data")(debug_data)
+    app.get("/debug-destinations")(debug_destinations)
 
 
 @app.post("/plan-trip")
@@ -152,11 +187,16 @@ def extract_trip_info_from_message(message: str) -> Dict[str, Any]:
         "hyderabad",
         "chennai",
         "kolkata",
-        "pune"
+        "pune",
+        "paris",
+        "london",
+        "new york"
     ]
 
     for destination in known_destinations:
-        if destination in text:
+        # Whole words only: "pune" must not match "opportunity" and "paris"
+        # must not match "comparison".
+        if re.search(r"\b" + re.escape(destination) + r"\b", text):
             if destination == "bengaluru":
                 extracted["destination"] = "Bangalore"
             elif destination == "amristar":
@@ -194,7 +234,8 @@ def extract_trip_info_from_message(message: str) -> Dict[str, Any]:
             "itinerary",
             "itineary",
             "itenary",
-            "give"
+            "give",
+            "visit"
         ]
 
         for index, word in enumerate(words):
@@ -331,10 +372,7 @@ def format_recommended_places(
     recommended_places: List[Dict[str, Any]]
 ) -> str:
     if not recommended_places:
-        return (
-            f"No recommended places found for {destination}.\n"
-            "Please check whether your JSONL data has matching destination/city/location/state values."
-        )
+        return f"No recommended places found for {destination}."
 
     reply = f"Recommended places for {destination}:\n\n"
 
@@ -343,7 +381,8 @@ def format_recommended_places(
         reply += f"   Destination: {place.get('destination', 'Not available')}\n"
         reply += f"   Category: {place.get('category', 'general')}\n"
         reply += f"   Description: {place.get('description', 'Not available')}\n"
-        reply += f"   Cost: ₹{place.get('cost', 'Not available')}\n"
+        symbol = currency_symbol(place.get("currency", "INR"))
+        reply += f"   Cost: {symbol}{place.get('cost', 'Not available')}\n"
         reply += f"   Time Required: {place.get('time_required', 'Not available')}\n\n"
 
     return reply
@@ -377,7 +416,8 @@ def format_itinerary(
             reply += f"Destination: {main_place.get('destination', 'Not available')}\n"
             reply += f"Category: {main_place.get('category', 'general')}\n"
             reply += f"Description: {main_place.get('description', 'Not available')}\n"
-            reply += f"Cost: ₹{main_place.get('cost', 'Not available')}\n"
+            symbol = currency_symbol(main_place.get("currency", "INR"))
+            reply += f"Cost: {symbol}{main_place.get('cost', 'Not available')}\n"
             reply += f"Time Required: {main_place.get('time_required', 'Not available')}\n"
 
         reply += "\n"
@@ -396,13 +436,23 @@ def format_budget(
             "Please provide days, travelers, and budget type."
         )
 
+    symbol = currency_symbol(budget.get("currency", "INR"))
+
+    def amount(key: str) -> str:
+        value = budget.get(key)
+
+        return "not available" if value is None else f"{symbol}{value}"
+
     reply = f"Budget estimate for your {days}-day trip to {destination}:\n\n"
-    reply += f"Hotel: ₹{budget.get('hotel', 0)}\n"
-    reply += f"Food: ₹{budget.get('food', 0)}\n"
-    reply += f"Transport: ₹{budget.get('transport', 0)}\n"
-    reply += f"Activities: ₹{budget.get('activities', 0)}\n"
-    reply += f"Total: ₹{budget.get('total', 0)}\n"
-    reply += f"Per Person: ₹{budget.get('per_person', 0)}\n"
+    reply += f"Hotel: {amount('hotel')}\n"
+    reply += f"Food: {amount('food')}\n"
+    reply += f"Transport: {amount('transport')}\n"
+    reply += f"Activities: {amount('activities')}\n"
+    reply += f"Total: {amount('total')}\n"
+    reply += f"Per Person: {amount('per_person')}\n"
+
+    if budget.get("note"):
+        reply += f"\n{budget['note']}\n"
 
     return reply
 
@@ -467,6 +517,9 @@ def create_chat_reply(
     if status == "partial_response":
         missing_fields = result.get("missing_fields", [])
 
+        if not recommended_places:
+            return result.get("message", "I have no places for this destination.")
+
         if wants_itinerary:
             if "days" in missing_fields:
                 return (
@@ -527,11 +580,17 @@ def create_chat_reply(
         if wants_budget:
             return format_budget(destination, days, budget)
 
-        total_budget = budget.get("total", 0)
+        total_budget = budget.get("total")
+        symbol = currency_symbol(budget.get("currency", "INR"))
+
+        if total_budget is None:
+            budget_line = "No total budget estimate is available for this destination."
+        else:
+            budget_line = f"Estimated total budget is {symbol}{total_budget}."
 
         return (
             f"Your {days}-day trip plan for {destination} is ready.\n"
-            f"Estimated total budget is ₹{total_budget}.\n\n"
+            f"{budget_line}\n\n"
             "You can ask:\n"
             "- recommend places\n"
             "- give me itinerary\n"
@@ -561,14 +620,14 @@ def chatbot(request: ChatRequest):
     ]:
         session_id = str(uuid4())
 
-        chat_sessions[session_id] = {
+        remember_session(session_id, {
             "destination": "",
             "interests": [],
             "days": 0,
             "travelers": 0,
             "budget_type": "",
             "members": []
-        }
+        })
 
         return {
             "session_id": session_id,
@@ -581,14 +640,14 @@ def chatbot(request: ChatRequest):
         session_id = str(uuid4())
 
     if session_id not in chat_sessions:
-        chat_sessions[session_id] = {
+        remember_session(session_id, {
             "destination": "",
             "interests": [],
             "days": 0,
             "travelers": 0,
             "budget_type": "",
             "members": []
-        }
+        })
 
     old_state = chat_sessions[session_id]
 
@@ -605,7 +664,7 @@ def chatbot(request: ChatRequest):
         new_data=extracted_data
     )
 
-    chat_sessions[session_id] = updated_state
+    remember_session(session_id, updated_state)
 
     try:
         result = run_trip_workflow(updated_state)

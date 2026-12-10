@@ -1,57 +1,95 @@
 # QuanTrip AI
 
-QuanTrip AI is an AI-assisted travel-planning project intended to turn a user's trip request into a structured itinerary. The project portfolio describes a Python/FastAPI backend using LLM tooling.
+Trip planner for 18 cities: 15 in India, plus Paris, London and New York. The repository holds two separate apps that share one set of data files.
 
-## Intended capabilities
+| App | Entry point | What it does | Needs API keys |
+|---|---|---|---|
+| LangGraph backend | `app1.py` | Chat or JSON request in, recommended places, rough budget and a day-by-day itinerary out. Plain Python rules over the data files, no LLM. | No |
+| Retrieval chatbot UI | `app.py` | Web page that retrieves 5 records for the requested city from a Chroma index (MiniLM embeddings) and asks Gemini to write an itinerary as JSON. | `GEMINI_API_KEY` |
 
-- Interpret a travel request in natural language.
-- Recommend places and organize an itinerary.
-- Help reason about budget and travel preferences.
-- Answer follow-up questions using the application's travel knowledge sources.
+Only the LangGraph backend has tests. The retrieval UI was not run or tested in the 2026-12 review because it needs a model download and a Gemini key.
 
-The exact endpoints, data sources, and available tools must be confirmed against the current source code; planned features should not be described as complete until tested.
-
-## Technology
-
-- Python
-- FastAPI
-- LangChain / LLM integrations
-- Retrieval or vector-store components where configured
-
-## Getting started
-
-```bash
-git clone https://github.com/parth656/QuanTrip.git
-cd QuanTrip
-```
-
-Inspect the repository's dependency manifest and application entry point before installing. Recommended local setup:
+## Run the LangGraph backend
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+uvicorn app1:app --reload
 ```
 
-Install the dependencies listed by the project, configure required API keys as environment variables, and start the FastAPI app using the actual module path. If the application uses Uvicorn, the command typically follows the form `uvicorn <module>:app --reload`; replace the placeholder with the verified module path.
+Open `http://127.0.0.1:8000/docs` for the API docs. `python terminal_chat.py` is a command-line chat client for the same server.
 
-## Configuration
+| Route | Purpose |
+|---|---|
+| `POST /plan-trip` | Structured request, full result |
+| `POST /chatbot` | Free-text message with a `session_id`, keeps the trip details between messages |
+| `GET /destinations` | Cities the data covers |
+| `GET /debug-data`, `GET /debug-destinations` | Raw records. Off unless `QUANTRIP_DEBUG=1`. |
 
-Create a local `.env` from a sanitized example file if the project uses dotenv. Never commit API keys, database credentials, user travel data, or generated local indexes.
+Set `QUANTRIP_CORS_ORIGINS` to a comma-separated list of origins to restrict CORS. The default is `*`. Credentials are not allowed.
 
-## API documentation
+### Example
 
-When running locally, FastAPI commonly exposes interactive API docs at `/docs` and an OpenAPI schema at `/openapi.json`, provided the application has not disabled these endpoints.
+```bash
+curl -s -X POST http://127.0.0.1:8000/plan-trip \
+  -H 'content-type: application/json' \
+  -d '{"destination":"Delhi","days":2,"travelers":2,"budget_type":"budget"}'
+```
 
-## Validation checklist
+Abridged response:
 
-- [ ] Add a sample request and response for each public endpoint.
-- [ ] Test invalid dates, unavailable destinations, and incomplete trip requests.
-- [ ] Validate budget arithmetic deterministically rather than relying on LLM prose.
-- [ ] Explain the source and freshness of place information.
-- [ ] Add tests for recommendation and itinerary generation.
-- [ ] Document deployment and persistent storage.
+```json
+{
+  "status": "success",
+  "destination": "Delhi",
+  "recommended_places": ["... 40 places, the first is India Gate ..."],
+  "budget_breakdown": {
+    "currency": "INR",
+    "hotel": 2400, "food": 1600, "transport": 600, "activities": 70,
+    "total": 4670, "per_person": 2335.0,
+    "note": "Hotel, food and transport use fixed default rates per day. Entry prices come from the data files."
+  },
+  "itinerary": {
+    "day_1": {
+      "morning": "Visit India Gate",
+      "main_place": {"name": "India Gate", "destination": "Delhi", "currency": "INR", "cost": 0}
+    }
+  }
+}
+```
 
-## Limitations
+### What the answers mean
 
-Travel recommendations and prices may be stale or incomplete. Users should independently verify opening hours, bookings, transport, and current costs before travel.
+- Places come only from the data files. A destination with no data, such as Tokyo, gets a message listing the cities that are covered, not a made-up plan.
+- Entry prices are the numbers in the data files, in the currency named in the column, for example `entry_fee_eur_estimate`. Files with no currency in the column name are treated as rupees.
+- Hotel, food and transport are fixed per-day rupee rates for three budget levels (`budget`, `mid-range`, `luxury`). They are not live prices. For Paris, London and New York no total is given, because those rupee rates do not apply there and the app has no exchange rate. Only the entry prices are summed.
+- The itinerary takes one main place per day from the ranked list, which follows the interests you gave and otherwise the file order. It repeats places when there are more days than places.
+- Chat destination detection is a keyword list in `app1.py` plus "to X" / "visit X". It is not a language model.
+
+## Run the retrieval chatbot UI
+
+```bash
+python -m pip install -r requirements-rag.txt
+cp .env.example .env      # then put your Gemini key in .env
+uvicorn app:app --reload
+```
+
+## Data
+
+`data/*.jsonl` holds one place per line, from several files with different column names. `travel_tools.normalize_place` maps them onto common fields (`destination`, `name`, `category`, `description`, `cost`, `currency`, `time_required`). The Banaras and Varanasi files overlap, so duplicate (destination, name) pairs are dropped when loading.
+
+The files describe themselves as a "curated RAG knowledge base" whose hours, prices and closures can change. The repository does not record who collected them or when. Check opening hours and prices before travelling.
+
+## Tests
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+The tests run the real graph on the real data. They cover destination matching, prices and currencies, the budget, the chat replies and the app settings.
+
+## Credits
+
+The retrieval chatbot (`rag/`, `app.py`, the first commits) was written by pratikbandpatte. The LangGraph tools, graph and chat backend (`travel_tools.py`, `travel_graph.py`, `app1.py`, `terminal_chat.py`) are Parth's. See `git log`.

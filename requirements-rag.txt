@@ -1,0 +1,15 @@
+# Retrieval chatbot UI (app.py and rag/). Not covered by the tests: it needs
+# a Hugging Face embedding model and a Google Gemini API key at run time.
+# Not installed or run in the review, so versions are left unpinned.
+fastapi
+uvicorn[standard]
+python-multipart
+jinja2
+python-dotenv
+langchain
+langchain-community
+langchain-huggingface
+langchain-chroma
+langchain-google-genai
+sentence-transformers
+jq
